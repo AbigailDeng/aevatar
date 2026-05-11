@@ -45,3 +45,52 @@ loning 在 §1 第二轮回复中说：*"ChatRuntime 感觉也不该存在. 实�
 - (c) 给出一个判断：**如果今天让你只能改三个文件**把 `ChatRuntime` 的 loop 性质再削弱一档，你会改哪三个文件？每个写一行该改什么。
 
 ## 答题区
+
+### 3.1
+
+**(a)** `ChatRuntime` 里的案发现场在 `src/Aevatar.AI.Core/Chat/ChatRuntime.cs:260`：
+
+```diff
++                    for (var round = 0; round < effectiveMaxToolRounds; round++)
+```
+
+这就是 §1 说的 in-stack loop：一次 `ChatStreamAsync` 调用栈里反复推进 `LLM -> tool -> LLM -> ...`，直到 `finalContent` 或轮数耗尽。
+
+**(b)** 这个 loop 单次循环体内至少有这些跨边界 / 长耗时 / 外部副作用：
+
+1. 跨网络 / SSE 流式 LLM：循环内调用 `StreamLlmRoundAsync(...)`（`ChatRuntime.cs:298`），内部再 `await foreach` 消费 `provider.ChatStreamAsync(...)`（`ChatRuntime.cs:653`）。
+2. 推送给外部消费者：`StreamLlmRoundCoreAsync` 把 chunk 写入 `writer.WriteAsync(...)`（`ChatRuntime.cs:659`）；循环体也直接写 `channel.Writer.WriteAsync(...)`（`ChatRuntime.cs:267`）。
+3. hook / middleware 边界调用：循环内跑 `_hooks.RunPostSamplingAsync(...)`（`ChatRuntime.cs:345`、`ChatRuntime.cs:418`），LLM 调用还包在 `MiddlewarePipeline.RunLLMCallAsync(...)` 里（`ChatRuntime.cs:641`）。
+4. tool 执行副作用：循环内通过 `streamingExecutor.AddTool(...)`（`ChatRuntime.cs:309`、`ChatRuntime.cs:432`）和 `GetRemainingResultsAsync(...)`（`ChatRuntime.cs:448`）推进工具；实际落到 `_tools.ExecuteToolCallAsync(...)`（`StreamingToolExecutor.cs:359`），tool 可能是外部 IO、跨 actor、远端 skill 或其他副作用。
+
+**(c)** 因为 `async/await` 只是释放线程，不会把推进语义变成 actor inbox 事件；它仍在当前逻辑调用栈里等待 LLM/tool/reply，而不是按 `CLAUDE.md:110` 要求的“发送请求 → 结束当前 turn → reply/timeout event 唤醒继续”。
+
+### 3.2
+
+| 维度 | §1 理想形态怎么说 | AgentRunGAgent 当前怎么做 | 是否对齐 |
+|-----|------------------|--------------------------|--------|
+| LLM sampling 是 actor inbox 一拍吗 | 每次 sampling 入 inbox | `GenerateReplyAsync` 内 await | 否 |
+| tool 调用是 actor inbox 一拍吗 | actor tool 回执续拍 | `ChatRuntime` 栈内执行 | 否 |
+| approval / timeout 是事件还是循环内特殊分支 | 事件/timeout 唤醒 | approval 无；timeout 是 CTS | 否 |
+| 当 actor turn 结束时，下一拍由谁触发 | self/reply/timeout event | `ChatRuntime` for 触发 | 否 |
+
+证据是 `HandleStartAsync` 直接 `await ProcessAsync(...)`（`AgentRunGAgent.cs:127`），`ProcessAsync` 在同一拍里做 metadata enrichment（`AgentRunGAgent.cs:217`）、完整 reply 生成（`AgentRunGAgent.cs:249`）、timeout catch（`AgentRunGAgent.cs:276`）、ready event 回送和终态持久化（`AgentRunGAgent.cs:316`）。
+
+结论：核心 LLM/tool 折成 1 拍。
+
+### 3.3
+
+**(a)** loning 不接受“短期保留 ChatRuntime 作为 IO worker”，是因为它仍把 agent 推进藏在一个通用 harness / loop 抽象里，而不是让软件工程里的 actor、事件、typed contract 自己成为 harness。
+
+**(b)** Issue #596 没完全照搬 loning 极端方案的两条理由：
+
+1. Phase A 先换 run actor 容器，降风险。
+2. Phase E 才拆 loop，IO 不回会话 actor。
+
+更具体地说，Issue #596 的路线是先把错误的 `ChannelLlmReplyInboxRuntime` hosted-service 容器换成 `AgentRunGAgent`，初期仍允许内部调用 `IConversationReplyGenerator` / `ChatRuntime`；同时“非目标”明确不把 LLM/tool 长耗时 IO 塞回 `ConversationGAgent`。
+
+**(c)** 如果今天只能改三个文件，我会这样削弱 `ChatRuntime` 的 loop 性质：
+
+1. `src/Aevatar.AI.Core/Chat/ChatRuntime.cs`：抽出 `RunSingleStreamingRoundAsync`，让它只做一次 sampling + stream normalize + round decision，不再拥有外层 `for` 推进。
+2. `agents/Aevatar.GAgents.NyxidChat/ConversationReplyGenerator.cs`：停止用 `runtime.ChatStreamAsync(..., MaxToolRounds, ...)` 一口气跑完整多轮，改成调用单轮 API 并把 round decision 返回给 run actor。
+3. `agents/Aevatar.GAgents.NyxidChat/AgentRunGAgent.cs`：把 `ProcessAsync` 的完整生成改成 `Start -> SampleRound -> ToolResults -> Continue/Ready` 的 self-message choreography，由 actor inbox 决定下一拍。

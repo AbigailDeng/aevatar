@@ -61,3 +61,51 @@ N. <项目相对路径>::<类型/接口名> — 它在这一拍干了什么（�
 > 说明：4 类中**允许有某一类为空**（只要 5 个名字全部分类完毕、证据成立即可）。如果你判定某类为空，请在答题区末尾写一句 *"X 类为空，因为 …"* 说明。把名字硬塞进不合适的类反而扣分。
 
 ## 答题区
+
+2.1 依赖链
+
+agents/Aevatar.GAgents.NyxidChat/NyxIdChatEndpoints.Relay.cs::NyxIdChatEndpoints.HandleRelayWebhookAsync — 收 relay 回调
+agents/Aevatar.GAgents.NyxidChat/NyxIdChatEndpoints.Relay.cs::EventEnvelope<NyxRelayInboundActivity> — 投会话 inbox [event]
+agents/Aevatar.GAgents.Channel.Runtime/Conversation/ConversationGAgent.cs::ConversationGAgent.HandleNyxRelayInboundActivityAsync — 准入去重 [event]
+agents/Aevatar.GAgents.NyxidChat/ChannelConversationTurnRunner.cs::ChannelConversationTurnRunner.RunInboundAsync — 生成 LLM 请求
+agents/Aevatar.GAgents.Channel.Runtime/Conversation/IChannelLlmReplyRunDispatcher.cs::IChannelLlmReplyRunDispatcher — run 投递端口
+agents/Aevatar.GAgents.NyxidChat/AgentRunDispatcher.cs::AgentRunDispatcher — 建 run envelope
+agents/Aevatar.GAgents.NyxidChat/AgentRunGAgent.cs::AgentRunGAgent.HandleStartAsync — run actor 执行 [event]
+agents/Aevatar.GAgents.NyxidChat/ConversationReplyGenerator.cs::NyxIdConversationReplyGenerator — 调流式生成
+src/Aevatar.AI.Core/Chat/ChatRuntime.cs::ChatRuntime — LLM/tool 流
+src/Aevatar.AI.Core/Tools/ToolCallLoop.cs::ToolCallLoop — 工具轮推进
+agents/Aevatar.GAgents.Channel.Runtime/TurnStreamingReplySink.cs::TurnStreamingReplySink — 投 chunk 回会话 [event]
+agents/channels/Aevatar.GAgents.Channel.NyxIdRelay/NyxIdRelayOutboundPort.cs::NyxIdRelayOutboundPort — reply/update 出站
+补充定位：第 2 行 HTTP 入口构造的是 EventEnvelope，payload 是 NyxRelayInboundActivity；第 11 行 sink 构造 EventEnvelope<LlmReplyStreamChunkEvent> 或 EventEnvelope<LlmReplyCardStreamChunkEvent>，投回 conversation actor，再由 ConversationGAgent.HandleLlmReplyStreamChunkAsync / HandleLlmReplyCardStreamChunkAsync 经 ChannelConversationTurnRunner.RunStreamChunkAsync 调到 NyxIdRelayOutboundPort。
+
+2.2 边界
+
+(a) ConversationGAgent 拒绝承担长耗时 LLM/tool IO；现在由 AgentRunGAgent.ProcessAsync 承担，内部调用 IConversationReplyGenerator.GenerateReplyAsync。
+
+(b) AgentRunGAgent 的 actorId 是 channel-agent-run:{correlationId}。它提供寻址/幂等，不做 stale 守门；stale 由 RequestedAtUnixMs + MaxRunRequestAgeMs gate 丢弃。
+actorId 构造：agents/Aevatar.GAgents.NyxidChat/AgentRunGAgent.cs::75-79。
+stale 判定：agents/Aevatar.GAgents.NyxidChat/AgentRunGAgent.cs::175-187。
+
+(c) 没有经过 Projection Pipeline。NeedsLlmReplyEvent 作为会话状态事实会被 ConversationGAgent 持久化一份去 token 的 copy，但投到 AgentRunGAgent 的是 runtime EventEnvelope<AgentRunStartRequested>，由 AgentRunDispatcher.DispatchAsync 直接投递 run actor inbox，不是 committed state event projection。
+
+2.3 演进状态识别
+
+- 实际跑过的命令：
+git fetch origin feature/lark-bot
+git grep -n "ChannelLlmReplyInboxRuntime\|IChannelLlmReplyRunDispatcher\|IChannelLlmReplyInbox\|AgentRunGAgent\|ToolCallLoop" FETCH_HEAD -- .
+gh issue view 596 --repo aevatarAI/aevatar --json number,title,body,url,comments
+
+ChannelLlmReplyInboxRuntime：历史 / 已下线。
+证据：当前代码没有实现类，只剩 tools/ci/test_polling_allowlist.txt::22 的历史测试路径；Issue #596 的 Phase A 明确要求下线 ChannelLlmReplyInboxRuntime，且验收标准写明它不再作为 hosted service 参与生产链路。
+
+IChannelLlmReplyRunDispatcher：保留的边界 / 适配点。
+证据：ConversationGAgent 只依赖端口：agents/Aevatar.GAgents.Channel.Runtime/Conversation/ConversationGAgent.cs::345-367；接口定义是无状态投递端口：agents/Aevatar.GAgents.Channel.Runtime/Conversation/IChannelLlmReplyRunDispatcher.cs::3-9；实现注册为 AgentRunDispatcher：agents/Aevatar.GAgents.NyxidChat/ServiceCollectionExtensions.cs::40。
+
+IChannelLlmReplyInbox：历史 / 已下线。
+证据：git grep 在当前 FETCH_HEAD 生产代码里没有找到该接口；Issue #596 Phase A 把 IChannelLlmReplyInbox 与旧 inbox runtime、旧 stream 一起列为下线对象。
+
+AgentRunGAgent：当前主链路。
+证据：AgentRunDispatcher 用 correlationId 创建/获取它并投递 start envelope：agents/Aevatar.GAgents.NyxidChat/AgentRunDispatcher.cs::37-58；AgentRunGAgent.HandleStartAsync 接收后进入 ProcessAsync：agents/Aevatar.GAgents.NyxidChat/AgentRunGAgent.cs::90-128。
+
+ToolCallLoop：待后续收敛。
+证据：当前仍被 NyxIdConversationReplyGenerator 创建并交给 ChatRuntime：agents/Aevatar.GAgents.NyxidChat/ConversationReplyGenerator.cs::181-188；Issue #596 同时指出 ChatRuntime / ToolCallLoop 的本地 loop 是后续拆解对象，Phase C/E 才逐步把 actor-backed tool continuation 化并弱化/删除 ToolCallLoop。

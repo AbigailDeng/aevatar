@@ -44,3 +44,64 @@ Issue #560 提示了一个命名警告：
 - (c) §5 的 loning reply 中提到："*StreamProxyGAgent 未来支持多模态的话, 那么 RoleGAgent 现在不能处理多模态. 整个体系感觉是要用策略模式之类的.*" — 把这条话转写成：**当前 `RoleGAgent` 的输入 / 输出契约面向多模态需要补什么**？给一个具体改造点（一句话即可，可以是新 proto field、新 message、新 sub-state）。
 
 ## 答题区
+
+### 7.1
+
+**(a)** 命令：
+
+```bash
+find . -name "TaskBoardGAgent.cs"
+```
+
+输出第一行：
+
+```text
+./src/Aevatar.Foundation.Core/MultiAgent/TaskBoardGAgent.cs
+```
+
+**(b)** `Aevatar.Foundation.Core` 在 `CLAUDE.md` / `docs/canon/architecture-vocabulary.md` 的语境里属于 **Foundation 层的 Core 项目 / 核心模块**，不是 application-level example，也不是 `examples/` / `samples/`。
+
+可引用 `docs/canon/architecture-vocabulary.md` 原文：
+
+> `Module | Actor / GAgent / 项目（Aevatar.<Layer>.<Feature>） | 任何"接口 + 实现"的单元，尺度无关；在 aevatar 主线上最常落到 Actor / GAgent / 一个 .csproj。`
+
+按 `Aevatar.<Layer>.<Feature>` 解析，`Aevatar.Foundation.Core` 的 `<Layer>` 是 `Foundation`，所以它属于 Foundation 层的 Core 项目。`CLAUDE.md` 也把 `Aevatar.Foundation.*` 列为 `src/` 生产代码范围。
+
+**(c)** 存在 4 条矛盾：
+
+- 仍在 Foundation 核心层
+- 仍像平台 primitive 暴露
+- 未退回 examples/samples
+
+### 7.2
+
+**(a)** 至少两个入口：
+
+- `src/Aevatar.Foundation.Abstractions/IActorRuntime.cs::LinkAsync` / `UnlinkAsync`
+- `src/Aevatar.Foundation.Runtime.Implementations.Orleans/Actors/OrleansActorRuntime.cs::LinkAsync` / `UnlinkAsync`
+
+这两个是 **抽象 + 实现** 的一对。抽象接口里 `LinkAsync` 注释为 `Creates a parent-child link by attaching childId under parentId`；Orleans 实现里会调用 `parent.AddChildAsync(childId)`、`child.SetParentAsync(parentId)`，并通过 `StreamForwardingRules.CreateHierarchyBinding(parentId, childId)` 建立层级转发绑定。
+
+另一个独立读侧入口是：
+
+- `src/Aevatar.Foundation.Abstractions/IActor.cs::GetParentIdAsync` / `GetChildrenIdsAsync`
+
+**(b)** loning 的反问对应 `CLAUDE.md` 的 **业务推进内聚** 约束：workflow / agent 已经定义自己处理什么消息、如何处理，actor 等 inbox 消息即可，任务推进应在 Actor 事件处理流程内完成，而不是再通过外部 `TaskBoard` 去“拿任务”。
+
+可引用原文：
+
+> `业务推进（成功/失败/分支/重试）在 Actor 事件处理流程内完成，保证顺序性与可重放性。`
+
+**(c)** 仅靠三件套不容易表达 “某个 GAgent 的可交互协议面”：它能接收/发出哪些事件、超时/重试如何定义、能否跨 scope 寻址、哪些事件需要 approval；需要补 Agent-to-agent protocol descriptor 这类 schema-level 元数据，而不是新增 TeamManager/TaskBoard 平台 primitive。
+
+### 7.3
+
+**(a)** 当前 `StreamingProxyGAgent` 的真实职责是：**群聊房间 broker，维护参与者与消息。**
+
+证据是 `agents/Aevatar.GAgents.StreamingProxy/streaming_proxy_messages.proto` 里的 `StreamingProxyGAgentState` 字段：`room_name`、`participants`、`messages`、`next_sequence`、`terminal_sessions`。
+
+**(b)** `SessionStreamGAgent` 真正想抽象的是：**session=actor 的外部长连接流会话。**
+
+它关注的是 SSE / WebSocket / WebRTC / provider stream 等长连接会话的 frame 序号、顺序保证、重连接续、能力协商、心跳状态和生命周期状态，而不是群聊房间业务状态。
+
+**(c)** 给 `RoleGAgent` 新增强类型 `RoleStreamFrameEvent` proto（`oneof text/audio/image/video/tool/control`，带 `session_id`、`sequence`、`direction`），并在 `RoleChatSessionState` 增加 frame sequence 子状态，让多模态输入/输出都走同一流帧契约，而不是只靠 `prompt/content` 文本字段加零散 `MediaContentEvent`。

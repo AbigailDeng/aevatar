@@ -26,3 +26,4 @@
 > 评分时会按上面 5 条逐一打钩。每漏一条扣 2 分。300 字以内的限制不是建议，是上限：超过 320 字（中文计，不含标点）按超界扣分。
 
 ## 答题区
+Aevatar 不复刻通用 harness，是因为四个底座已定义了自己的执行栈：Orleans 上的 GAgent/actor runtime 让 agent 是可寻址、可恢复的业务 actor；EventEnvelope+stream 已是统一 message plane；event sourcing 的 actor-owned state 是权威记忆；CommittedStateEventPublished→projection/readmodel 是观察和查询链路。因此 in-stack while-loop、旁挂 vector memory、中心 policy config 不是“也能做”，而是绕开主干的多余第二系统。代价是现阶段不如 LangChain 快速拼 demo，新增能力要先建 event/state/projection；回报是符合 CLAUDE.md“只保留一条权威业务主链路”，获得可恢复、可观察、可治理的长期架构。

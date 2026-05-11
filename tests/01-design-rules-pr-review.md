@@ -90,3 +90,72 @@ public sealed record ChatTurnAppendedEvent
 ```
 
 ## 答题区
+A. 违反了 中间层状态约束（强制） — 禁止中间层维护 `entity/actor/workflow-run/session` 等 ID → 上下文/事实状态的进程内映射（`Dictionary<>`/`ConcurrentDictionary<>`/`HashSet<>`/`Queue<>`）。对应 CI 脚本tools/ci/architecture_guards.sh
+
+```csharp
+// 删掉 WorkflowRunIndex，把 WorkflowRunContext 作为 WorkflowRunGAgent 自己的 typed state，由发给该 run actor 的 command/event 更新
+// proto: WorkflowRunState { WorkflowRunContextState context = 21; }
+message WorkflowRunContextUpdatedEvent { WorkflowRunContextState context = 1; }
+
+[EventHandler]
+Task HandleUpdateWorkflowRunContext(UpdateWorkflowRunContext cmd) =>
+    PersistDomainEventAsync(new WorkflowRunContextUpdatedEvent { Context = cmd.Context });
+
+TransitionState(s, e) => Match(s, e)
+    .On<WorkflowRunContextUpdatedEvent>((x, evt) => x with { Context = evt.Context });
+```
+
+B. 违反了：Actor 执行模型（强制）- 单线程事实源：禁止 `lock/Monitor/ConcurrentDictionary` 作为并发补丁维护事实状态；Actor 执行模型（强制）；Actor 执行模型（强制）- 业务推进内聚：工作流推进（成功/失败/分支/重试）在 Actor 事件处理流程内完成，保证顺序性与可重放性。还有对应脚本 tools/ci/architecture_guards.sh 中会拦截 GAgentBase 系状态对象里的直接 State.Stage = ChatTurnStage.Completed;
+
+改写
+
+```csharp
+OnHttpToolFinishedAsync(r) =>
+    PublishSelfAsync(new ToolFinishedSignal(r.TurnId, r.CallId, r.TypedPayload));
+
+OnActorSignal(s):
+    if !State.IsPending(s.TurnId, s.CallId): return
+    RaiseEvent(ToolResultRecordedEvent(s.TurnId, s.CallId, s.TypedPayload))
+    if State.PendingToolIds.Count == 1: RaiseEvent(TurnCompletedEvent(s.TurnId))
+    ConfirmEventsAsync()
+Apply(events) => update State only in TransitionState/applier
+```
+
+C. 违反了测试与质量门禁 - 轮询等待门禁（`test_stability_guards.sh`）强制：禁止随意 `Task.Delay(...)`/`WaitUntilAsync(...)`。对应脚本 tools/ci/test_stability_guards.sh
+改写
+```csharp
+runId = NewRunId()
+observed = ProjectionProbe.WaitForAsync(runId, s => s.Status == Completed, ct)
+
+receipt = await client.PostAsync($"/api/scopes/x/workflows/y/runs/{runId}", body, ct)
+receipt.Accepted.Should().BeTrue()
+
+snap = await observed
+snap.Status.Should().Be(Completed)
+```
+
+D. 违反了读写边界 : 禁止侧读冒充 query：禁止直读其他 actor 的 event store、持久态快照或"事实重建器"拼装查询结果。对应脚本： tools/ci/cqrs_eventsourcing_boundary_guard.sh。
+改写
+```csharp
+public sealed class WorkflowRunQueryService(IWorkflowRunReadModelQueryPort reads)
+{
+    public async Task<RunDto?> GetAsync(string runId, CancellationToken ct)
+    {
+        var snapshot = await reads.GetRunSnapshotAsync(runId, ct);
+        return snapshot is null ? null : mapper.ToDto(snapshot);
+    }
+}
+```
+
+E. 违反了序列化（强制）- 统一 Protobuf：`State`、领域事件、命令、回调载荷、快照、缓存载荷、跨 Actor/跨节点内部传输对象全部使用 Protobuf。无对应 CI 脚本，规则仅在 CLAUDE.md 文字层
+
+```proto
+message ChatTurnAppendedEvent {
+  string run_id = 1;
+  ChatTurnPayload payload = 2;
+}
+message ChatTurnPayload {
+  repeated ChatMessage appended_messages = 1;
+  ChatTurnStage stage = 2;
+}
+```
