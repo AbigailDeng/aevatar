@@ -26,3 +26,5 @@
 > 评分时会按上面 5 条逐一打钩。每漏一条扣 2 分。300 字以内的限制不是建议，是上限：超过 320 字（中文计，不含标点）按超界扣分。
 
 ## 答题区
+
+Aevatar 不复刻通用 harness，因为它已有 Orleans 上的 GAgent/actor runtime、`EventEnvelope`+stream 的 message plane、event sourcing 的 actor-owned state，以及 `CommittedStateEventPublished(state_event + state_root)` 到 projection/readmodel 的观察链路。#568 原文说：“Harness 的方向不是另起一套框架，而是把这些能力收敛成可描述、可治理、可观察、可扩展的运行时产品能力。”所以 in-stack while-loop、旁挂 vector memory、中心 policy config 在这里是结构性多余：推进应进 actor inbox，记忆应是 state/event/readmodel，治理应落 schema/boundary/actor/topology。代价是短期不能像 LangChain 那样快速堆 executor、memory、tool router；每个能力都要建 typed contract、事件和投影，迭代更慢。回报是崩溃可恢复、边界可治理、状态可观察，且分布式语义不靠本地调用栈碰运气。

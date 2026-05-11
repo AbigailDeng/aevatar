@@ -61,3 +61,47 @@ N. <项目相对路径>::<类型/接口名> — 它在这一拍干了什么（�
 > 说明：4 类中**允许有某一类为空**（只要 5 个名字全部分类完毕、证据成立即可）。如果你判定某类为空，请在答题区末尾写一句 *"X 类为空，因为 …"* 说明。把名字硬塞进不合适的类反而扣分。
 
 ## 答题区
+
+### 2.1 依赖链
+
+1. `agents/Aevatar.GAgents.NyxidChat/NyxIdChatEndpoints.Relay.cs::HandleRelayWebhookAsync` — 解析/鉴权 relay。
+2. `agents/channels/Aevatar.GAgents.Channel.NyxIdRelay/NyxIdRelayTransport.cs::Parse` — 归一化 `ChatActivity`。
+3. `agents/Aevatar.GAgents.NyxidChat/NyxIdChatEndpoints.Relay.cs::ConversationGAgent` — 构造 `EventEnvelope` 直投会话 actor（lines 125-138）。[event]
+4. `agents/Aevatar.GAgents.Channel.Runtime/Conversation/ConversationGAgent.cs::HandleNyxRelayInboundActivityAsync` — 捕获 reply token。
+5. `agents/Aevatar.GAgents.Channel.Runtime/Conversation/ConversationGAgent.cs::HandleInboundActivityCoreAsync` — 生成并持久化 `NeedsLlmReplyEvent`（lines 123-134）。[event]
+6. `agents/Aevatar.GAgents.Channel.Runtime/Conversation/IChannelLlmReplyRunDispatcher.cs::DispatchAsync` — 会话到 run 的窄 port。
+7. `agents/Aevatar.GAgents.NyxidChat/AgentRunDispatcher.cs::DispatchAsync` — 用 `EventEnvelope<AgentRunStartRequested>` 投到 run stream（lines 42-58）。[event]
+8. `agents/Aevatar.GAgents.NyxidChat/AgentRunGAgent.cs::HandleStartAsync/ProcessAsync` — run actor 做 stale/token gate。
+9. `agents/Aevatar.GAgents.NyxidChat/ConversationReplyGenerator.cs::GenerateReplyAsync` — 构建工具并调用 `ChatRuntime.ChatStreamAsync`。
+10. `src/Aevatar.AI.Core/Chat/ChatRuntime.cs::ChatStreamAsync` / `src/Aevatar.AI.Core/Tools/ToolCallLoop.cs::ToolCallLoop` — LLM stream + tool loop。
+11. `agents/Aevatar.GAgents.Channel.Runtime/TurnStreamingReplySink.cs::DispatchOneAsync` — chunk 封成 `EventEnvelope` 回投会话（lines 410-420）。[event]
+12. `agents/Aevatar.GAgents.Channel.Runtime/Conversation/ConversationGAgent.cs::HandleLlmReplyStreamChunkAsync` / `agents/channels/Aevatar.GAgents.Channel.NyxIdRelay/NyxIdRelayOutboundPort.cs::SendAsync/UpdateAsync` — actor 内发送/编辑 Lark 回复。
+
+### 2.2 边界
+
+(a) 不执行 LLM/tool IO；交给 `AgentRunGAgent.ProcessAsync`。
+
+(b) `BuildActorId(correlationId)` 管寻址/幂等；stale 看 `RequestedAtUnixMs`。证据：`AgentRunDispatcher.cs:37-40`、`AgentRunGAgent.cs:175-186`。
+
+(c) 不经过 Projection；`DispatchAsync` 发 `AgentRunStartRequested` 业务消息，不是 committed fact 投影。
+
+### 2.3 演进状态识别
+
+我实际跑过：
+
+```bash
+rg -n "ChannelLlmReplyInboxRuntime|IChannelLlmReplyInbox|IChannelLlmReplyRunDispatcher|AgentRunGAgent|ToolCallLoop" -S .
+gh issue view 596 --repo aevatarAI/aevatar --comments
+```
+
+`ChannelLlmReplyInboxRuntime`：历史 / 已下线。`origin/feature/lark-bot` 生产源码无实现/注册，只剩测试迁移、allowlist、注释/文档痕迹；Issue #596 Phase A 要把 `ChannelLlmReplyInboxRuntime / IChannelLlmReplyInbox / channel-runtime:llm-reply:inbox stream` 下线。
+
+`IChannelLlmReplyRunDispatcher`：保留的边界 / 适配点。源码仍在 `agents/Aevatar.GAgents.Channel.Runtime/Conversation/IChannelLlmReplyRunDispatcher.cs:7-9`，注释说它是 `ConversationGAgent` hand off deferred LLM reply 的 stateless port；实现是 `AgentRunDispatcher`。
+
+`IChannelLlmReplyInbox`：历史 / 已下线。生产源码无接口定义/DI 注册；历史测试和 allowlist 仍有迁移痕迹；Phase A 明确“移除或废弃 `IChannelLlmReplyInbox`”。
+
+`AgentRunGAgent`：当前主链路。`AgentRunDispatcher.cs:38-58` 创建/投递 run actor，`AgentRunGAgent.cs:90-128` 处理 `AgentRunStartRequested`，`AgentRunGAgent.cs:249-253` 调 `_replyGenerator.GenerateReplyAsync`。
+
+`ToolCallLoop`：待后续收敛。当前链路还会经过它：`ConversationReplyGenerator.cs:181-188` new `ChatRuntime(... new ToolCallLoop(...))`。但 Issue #596 评论原文判断 `ChatRuntime + ToolCallLoop 的多轮 for 循环是 in-stack continuation`，属于后续拆解对象。
+
+`当前主链路` 归 `AgentRunGAgent`；`ToolCallLoop` 仍被当前执行路径调用，但按 #596 Phase E 归到“待后续收敛”。

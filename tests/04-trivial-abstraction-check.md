@@ -55,7 +55,7 @@ public interface ICapabilityRegistry
 }
 ```
 
-`CapabilityDescriptor` 内部字段就是 `IAgentTool` 已有的 name / args schema / `IsReadOnly` / `RequiresApproval`，加上一个 `source` 字段标记是 NyxID-backed 还是 Aevatar-native。
+`CapabilityDescriptor` 内部字段就是 `IAgentTool` 已有的 name / args schema / `ApprovalMode` / `IsReadOnly` / `IsDestructive` / `RequiresApproval(argumentsJson)`，加上一个 `source` 字段标记是 NyxID-backed 还是 Aevatar-native。
 
 理由："前端要画一个统一的'能力中心'页面。"
 
@@ -96,3 +96,55 @@ public sealed class AgentRunGAgent : GAgentBase<...> { ... }
 理由："让 schema-level 治理对每个 GAgent 都成立。"
 
 ## 答题区
+
+### 提案 1：`AgentGovernanceProfile`
+
+(a) 是 trivial 抽象。
+
+(b) 它把已有结构重新编目：`IAgentTool.ParametersSchema / ApprovalMode / IsReadOnly / IsDestructive / RequiresApproval(argumentsJson)`（`src/Aevatar.AI.Abstractions/ToolProviders/IAgentTool.cs:12-31`）、`ToolApprovalMiddleware`（`src/Aevatar.AI.Core/Middleware/ToolApprovalMiddleware.cs:42-88`）、NyxID scope/approval 边界、GAgent 自己的事件 handler gate、parent/child topology。#568 §4 明确说中心化 `AgentGovernanceProfile` “只描述已有约束”。
+
+(c) 不适用；它没有产生新约束，只产生同步成本和治理错觉。
+
+(d) 拒绝。改写为四层治理落点：schema typed args/risk、boundary allowlist/NyxID scope、actor command reject、topology parent/child link。
+
+### 提案 2：`ICapabilityRegistry`
+
+情形 1：`source` 只用于前端展示。
+
+(a) 是 trivial 抽象。
+
+(b) 它只是包装 `IAgentToolSource.GetToolsAsync`、`IAgentTool.Name/Description/ParametersSchema/ApprovalMode/IsReadOnly/IsDestructive/RequiresApproval(argumentsJson)`，加一个 UI label；运行时仍走原 tool source 路径。
+
+(c) 不适用。
+
+(d) 拒绝为运行时平台抽象；可改写成 `ICapabilityCatalogQueryPort` readmodel/DTO，仅供前端查询展示。
+
+情形 2：`source` 被运行时消费做路由/治理/approval 分流。
+
+(a) 视情况，不天然 trivial。
+
+(b) 如果只是 `switch source` 再调用原 provider，仍包装 `IAgentToolSource` + `ToolApprovalMiddleware`，是 trivial。
+
+(c) 若它产生新的 boundary hard rule，例如 NyxID-backed 工具只能走 NyxID proxy/approval，Aevatar-native 工具必须走本地 actor gate，则它新增的是 Boundary-level / Schema-level 约束。
+
+(d) 改写为按职责命名的 `ICapabilityResolutionPort` + typed `CapabilityOrigin`，并把 hard rule 放到 dispatch/boundary，不让前端展示字段偷偷变成治理语义。
+
+### 提案 3：`ITurnContextStore`
+
+(a) 是 trivial 且违规。
+
+(b) 它把 actor state / pending approval / event continuation 重新包装成 `turnId -> TurnContext`：现有结构包括 `RoleGAgentState.PendingApproval`（`ai_messages.proto:119-142`）、`PendingToolApprovalPersistedEvent`（`ai_messages.proto:144-147`）、`SendToAsync(Id, continuationRequest)`（`RoleGAgent.cs:128`）。
+
+(c) 不适用；`InMemoryTurnContextStore : ConcurrentDictionary` 还违反中间层状态约束。
+
+(d) 拒绝。改写为 actor-owned `PendingTurnContinuationState` proto + self-message/reply event；工具回调只发事件，actor 内恢复最小上下文。
+
+### 提案 4：`AgentProtocolDescriptor`
+
+(a) 不是 trivial，前提是它真参与编译/dispatch 校验。
+
+(b) 不只是包装现有 handler 名字；如果只生成文档那就退化为 trivial。
+
+(c) 它新增 schema-level/topology-level 治理：入站事件 closed-world、跨 scope 可达性、默认 timeout/approval 都可在投递前验证，让违规命令“无法构造/无法到达”。这落在 Foundation/Runtime 的 schema/dispatch contract，而不是 Application 中心 profile。
+
+(d) 接受方向，但改写为 proto option/source generator manifest + dispatch port 校验；attribute 只做开发期声明，权威契约应生成 typed manifest 并纳入测试。

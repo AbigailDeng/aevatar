@@ -73,3 +73,35 @@ public interface IConversationQueryPort
 > 提示：这是开放题。结论本身不计分（1～5 都可能被接受），评分点是 (a)(b)(c) 是否言之有据。
 
 ## 答题区
+
+### 6.1 读写分离
+
+(a)
+
+候选 1 不合规：给 `IConversationGAgent` 加 `GetRecentMessagesAsync` 是直接读 write actor 当前状态，混淆 command/write 与 query/read。
+
+候选 2 最不合规：Application query path 读 `IEventStore` 并 replay，违反 query-time replay 与侧读冒充 query。
+
+候选 3 合规：`IConversationQueryPort` 读 conversation_messages readmodel，并返回 `stateVersion`，符合 Projection -> ReadModel -> Query。
+
+(b) 候选 2 至少违反两条：
+
+- CLAUDE.md §权威状态 / ReadModel / Projection：`QueryPort/QueryService/ApplicationService 不得在请求路径读 IEventStore、重放 events、临时重建 state mirror`。
+- CLAUDE.md §权威状态 / ReadModel / Projection：`读取走窄 query contract 或 projection，禁止 Application/Infrastructure 直读 write-model 内部状态`。
+- CLAUDE.md §权威状态 / ReadModel / Projection：`正常路径禁止 replay：query path 和 projection path 不依赖 event replay/rebuild/backfill`。
+
+(c)
+
+情形 1：不该挂在最近消息列表 DTO 上。`is_sampling` 不是消息列表事实，且弱读必须诚实暴露版本/刷新戳；把瞬时 run 状态塞进 conversation messages 会混用 readmodel 语义。
+
+情形 2：作为 `run_current_state` readmodel 的 typed 字段合规，版本来自 run actor committed version。但它仍是最终一致弱读，不适合前端“瞬时流式态”；这类 UI 体验更适合 live observation/stream。
+
+### 6.2 UserMemoryGAgent 与 #568 §3
+
+(a) 类比论证：它对应 §3 表里的 `User preference -> User GAgent 的 state`。`UserMemoryGAgent` 是 user-scoped actor（`UserMemoryGAgent.cs:9-20`），持有用户偏好/指令/上下文条目；不是独立 Harness Memory 平台。
+
+(b) 结构性判断：它不是旁挂式 sidecar memory。状态是 protobuf：`UserMemoryState` / `MemoryEntryAddedEvent` 在 `user_memory_messages.proto:16-24`；写入经 `PersistDomainEventAsync`（`UserMemoryGAgent.cs:26-39`），读取经 projection document store（`ActorBackedUserMemoryStore.cs:204-220`）。
+
+(c) 命名 vs 抽象：命名有轻微风险。`UserMemoryGAgent` 容易暗示 Memory 是平台模块，触发 §3 所说“新词覆盖已有结构，认知负担 +1”。可改成 `UserProfileGAgent` / `UserPreferenceGAgent`，或继承更明确的 `UserStateGAgent`，把 memory 降级成 user-owned profile/preference state。
+
+(d) 评分：4 分。结构上合规：actor-owned protobuf state + domain event + readmodel，没有 query-time replay/vector sidecar。扣 1 分在命名上，因为 “Memory” 容易被误读成 #568 已作废的独立 Harness 模块。

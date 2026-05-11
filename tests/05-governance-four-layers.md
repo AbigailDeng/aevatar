@@ -48,3 +48,32 @@ loning 的 reply 原文：*"所有的 agents 在定义过程中会定义自己�
 - (c) 如果接受 loning 这条主张，第一步最该改的是哪个文件 / 注册点？写出完整路径并给一句改法。
 
 ## 答题区
+
+### 5.1 四层映射
+
+| 层级 | 当前仓库的对应机制（路径::类型） | 它阻止了什么样的违规 |
+|------|------------------------------|--------------------|
+| Schema-level | `src/Aevatar.AI.Abstractions/ToolProviders/IAgentTool.cs::ParametersSchema`；`AgentToolSchemaGenerator.GenerateSchema` | 工具参数不满足 schema 就无法构造有效调用。 |
+| Boundary-level | `agents/channels/Aevatar.GAgents.Channel.NyxIdRelay/NyxIdRelayAuthValidator.cs::ValidateAsync`；`NyxIdRelayOutboundPort.SendAsync` | 无 JWT/scope/reply token 的 relay 请求发不出/不接收。 |
+| Actor-level | `agents/Aevatar.GAgents.NyxidChat/AgentRunGAgent.cs::ProcessAsync` | 陈旧或缺 relay token 的请求被 drop。 |
+| Topology-level | `src/Aevatar.Foundation.Abstractions/IActorRuntime.cs::LinkAsync`；`OrleansActorRuntime.LinkAsync` | parent/child link 决定消息是否在拓扑路径上。 |
+
+证据：`IAgentTool` 明确有 `ParametersSchema`、`ApprovalMode`、`IsReadOnly`、`IsDestructive`、`RequiresApproval(argumentsJson)`（`IAgentTool.cs:12-31`）；`AgentRunGAgent` stale gate 在 `AgentRunGAgent.cs:175-186`，reply token gate 在 `AgentRunGAgent.cs:190-200`；`OrleansActorRuntime.LinkAsync` 持久化 parent/child 并 upsert forwarding binding（`OrleansActorRuntime.cs:96-110`）。
+
+### 5.2 IToolCallMiddleware 是 hard gate 还是 hook？
+
+(i) F。#568 §4 原文说 Hooks 是 best-effort 旁路，`不承担 hard gate`；同步阻断只是调用栈现象，不是结构性不可绕过。
+
+(ii) T。`YieldApprovalHandler` 立即返回 Yield，并说明 actor 会持久化 pending state、发布 approval request、调度 durable timeout（`YieldApprovalHandler.cs:10-15`）；`PendingToolApprovalState` 是 protobuf state（`ai_messages.proto:131-142`）。
+
+(iii) F。throw 仍是 hook/middleware 里的运行时行为；#568 §4 要求 hard gate 必须在 schema/boundary/actor/topology 四层结构内。
+
+(iv) F。#568 §4 明确说 `Hook 失败不阻断主流程是设计特性，不是 bug`，这是为了逼迫真治理进入四层结构。
+
+### 5.3 loning 的 “Hooks 跟 GAgent 基类绑定”
+
+(a) 翻译成 CLAUDE.md 语言，是 §顶级架构约束（最高优先级）— 依赖反转 / 命名语义优先 与 §Actor 执行模型（强制）的延伸：能力边界要绑定有语义的 actor/GAgent 基类和 typed contract，而不是泛化 hook bag。
+
+(b) 当前部分违反。`RoleGAgent` 构造函数直接收 `IEnumerable<IToolCallMiddleware>? toolMiddlewares`（`src/Aevatar.AI.Core/RoleGAgent.cs:43`），`AIGAgentBase` 又统一把 `ToolApprovalMiddleware` 放进所有 AI agent 的 tool middleware 链（`AIGAgentBase.cs:310-317`）。这说明 tool hook 是跨 GAgent 泛化注册，不是某个更窄语义基类的 gate。
+
+(c) 第一步改 `src/Aevatar.AI.Core/AIGAgentBase.cs` 的 middleware 构建点：抽出 `ToolGovernedRoleGAgentBase` 或 typed `IToolGovernancePolicy`，让 approval/gate 由有语义的 role/tool-capable agent 基类声明；`IToolCallMiddleware` 保留 trace/metrics/debug hook，不承载 deny 语义。

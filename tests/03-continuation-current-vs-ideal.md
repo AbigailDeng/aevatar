@@ -45,3 +45,50 @@ loning 在 §1 第二轮回复中说：*"ChatRuntime 感觉也不该存在. 实�
 - (c) 给出一个判断：**如果今天让你只能改三个文件**把 `ChatRuntime` 的 loop 性质再削弱一档，你会改哪三个文件？每个写一行该改什么。
 
 ## 答题区
+
+### 3.1 loop 的案发现场
+
+(a) `src/Aevatar.AI.Core/Chat/ChatRuntime.cs:260`
+
+```diff
++                    for (var round = 0; round < effectiveMaxToolRounds; round++)
+```
+
+这就是 #568 §1 说的 in-stack loop：一次调用栈里反复 `LLM -> tool -> append history -> next round`。
+
+(b) 单轮内至少有这些跨边界/长耗时/副作用：
+
+- `StreamLlmRoundAsync(provider, roundRequest, channel.Writer, ...)`（`ChatRuntime.cs:298-304`）跨 provider 调 LLM，并把 delta 写到 channel。
+- `await _hooks.RunPostSamplingAsync(...)`（`ChatRuntime.cs:345`、`418`）调用 hook/middleware，可能阻断或改写 tool 调度。
+- `streamingExecutor.AddTool(toolCall)` / `GetRemainingResultsAsync`（`ChatRuntime.cs:304-310`、`448-453`）触发工具执行并收集外部结果。
+- `channel.Writer.WriteAsync(...)`（`ChatRuntime.cs:267-268`、`460-461`）向外部消费者推送流式 chunk。
+- `TextToolCallParser.Parse(...)` + `StreamingToolExecutor` fallback（`ChatRuntime.cs:328-374`）在同一栈内解析/执行文本工具调用。
+
+(c) 它虽然是 `async/await`，但 actor turn 仍在等待 LLM/tool/hook 的完成后继续推进下一轮；这违反 CLAUDE.md §Actor 执行模型“跨 actor 等待必须 continuation 化”，理想形态应是发事件、结束 turn、由 reply/timeout/self-message 唤醒。
+
+### 3.2 AgentRunGAgent 对照
+
+| 维度 | §1 理想形态怎么说 | AgentRunGAgent 当前怎么做 | 是否对齐 |
+|-----|------------------|--------------------------|--------|
+| LLM sampling 是 actor inbox 一拍吗 | `LLMSamplingRequested/Completed` 各一拍 | `ProcessAsync` 内 await `GenerateReplyAsync` | 否 |
+| tool 调用是 actor inbox 一拍吗 | `ToolInvocationRequested/Completed` 各一拍 | 藏在 `ChatRuntime/ToolCallLoop` | 否 |
+| approval / timeout 是事件还是循环内特殊分支 | 平等事件，actor state 对账 | approval 已部分事件化；LLM timeout 仍 `CancellationTokenSource` | 部分 |
+| 当 actor turn 结束时，下一拍由谁触发 | self-message/reply/timeout event | run 结束后 `SendToAsync` 回 conversation；内部多轮未拆 | 部分 |
+
+结论：多拍折成 1 个 run turn。
+
+### 3.3 loning 的 “ChatRuntime 不该存在”
+
+(a) loning 不接受“短期保留 IO worker”，因为 `ChatRuntime` 把 prompt、LLM streaming、tool dispatch、history append、下一轮决策都压成一个 Runtime 函数，仍是“线性 loop 思维”，不是 actor event choreography。
+
+(b) Issue #596 没完全照搬的理由：
+
+- Phase A 先“杀掉 hosted-service，落 virtual actor”，不是立刻重写所有 executor。
+- Phase A 明确 `ChatRuntime` 初期仍保留在 actor turn 内；Phase E 才继续削弱 local loop。
+- 非目标/压一压部分说不要 ES 到每轮 LLM round/tool call，避免事件爆炸。
+
+(c) 只能改三个文件时：
+
+- `agents/Aevatar.GAgents.NyxidChat/AgentRunGAgent.cs`：把 LLM timeout、reply generation started/completed/failure 变成 typed self/reply events，先让 run state 可观察。
+- `agents/Aevatar.GAgents.NyxidChat/ConversationReplyGenerator.cs`：把 `ChatRuntime` 降级成单次 sampling facade，停止在这里拥有 run/turn 决策。
+- `src/Aevatar.AI.Core/Chat/ChatRuntime.cs`：抽出 `StreamOneRoundAsync`，让多轮 `for` 决策可由外部 actor 驱动，保留 provider streaming/parser IO。

@@ -44,3 +44,42 @@ Issue #560 提示了一个命名警告：
 - (c) §5 的 loning reply 中提到："*StreamProxyGAgent 未来支持多模态的话, 那么 RoleGAgent 现在不能处理多模态. 整个体系感觉是要用策略模式之类的.*" — 把这条话转写成：**当前 `RoleGAgent` 的输入 / 输出契约面向多模态需要补什么**？给一个具体改造点（一句话即可，可以是新 proto field、新 message、新 sub-state）。
 
 ## 答题区
+
+### 7.1 现状盘点
+
+(a) 命令与输出第一行：
+
+```bash
+$ find . -name 'TaskBoardGAgent.cs'
+./src/Aevatar.Foundation.Core/MultiAgent/TaskBoardGAgent.cs
+```
+
+(b) `Aevatar.Foundation.Core` 属于 Foundation 核心层。`docs/canon/architecture.md:73-80` 写：`Aevatar.Foundation.Core 提供框架核心实现`，包括 `GAgentBase`、pipeline、context、state guard 等；`architecture-vocabulary.md:24` 也把 Actor/GAgent/项目视为 Module 尺度。
+
+(c) 至少三条矛盾：
+
+- #568 §5 说 `TaskBoardGAgent` 不是 platform primitive。
+- #568 §5 建议移到 `examples/` 或 `samples/`。
+- 放在 `Foundation.Core` 会把 application pattern 变成 SDK 核心。
+- 命名仍是通用 TaskBoard，而非具体业务名。
+
+### 7.2 三件套是否足够
+
+(a) parent/child link 的当前 API：
+
+- 抽象：`src/Aevatar.Foundation.Abstractions/IActorRuntime.cs::LinkAsync`（lines 32-36）。
+- Orleans 实现：`src/Aevatar.Foundation.Runtime.Implementations.Orleans/Actors/OrleansActorRuntime.cs::LinkAsync`（lines 96-110），调用 `AddChildAsync/SetParentAsync` 并注册 forwarding binding。
+
+这是一对 interface ↔ impl。另一个使用入口是 `src/workflow/Aevatar.Workflow.Core/Primitives/WorkflowStepTargetAgentResolver.cs::runtime.LinkAsync`，把 workflow actor 与 target actor 建拓扑。
+
+(b) loning 的反问对应 CLAUDE.md §Actor 执行模型 — 业务推进内聚 / 跨 actor 等待 continuation 化：actor 已由 workflow/handler 声明自己处理什么消息，就应等消息进 inbox 推进，而不是主动去 task board 拉任务。
+
+(c) 仅靠三件套不容易表达“多人并行修改同一产物后合并”。#568 §5 的主要缺口也提到 artifact/work lease/conflict detection/merge result/review decision；需要 typed artifact lease + merge/review readmodel/事件契约，而不是新增 TaskBoard primitive。
+
+### 7.3 StreamProxy 命名歧义
+
+(a) 当前 `StreamingProxyGAgent` 是群聊房间 broker：维护 `participants/messages/terminal_sessions`，接收参与者消息并广播给 SSE 订阅者。证据见 `StreamingProxyGAgent.cs:12-17` 与 `streaming_proxy_messages.proto:25-31`。
+
+(b) Issue #560 RFC 的 `SessionStreamGAgent` 想抽象外部长连接 session 的 lifecycle / seq / ack / heartbeat / reconnect / bounded replay；不是 room broker，也不是 projection observation。
+
+(c) `RoleGAgent` 不该再新增一套多模态字段；输入侧已有 `ChatRequestEvent.input_parts`，输出侧已有 `MediaContentEvent` 与 `RoleChatSessionCompletedEvent.output_parts`。要补的是 typed 策略/路由契约，例如按 `ChatContentPartKind` 选择 text/image/audio/video 处理策略，并让 run 输出 frame 明确区分 text delta / media / control。
