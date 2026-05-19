@@ -53,7 +53,7 @@ describe('TeamCreatePage', () => {
     renderWithQueryClient(React.createElement(TeamCreatePage));
 
     expect(await screen.findByText('Aevatar / Teams')).toBeTruthy();
-    expect(screen.getByRole('heading', { level: 2, name: 'Create Team' })).toBeTruthy();
+    expect(screen.getByRole('heading', { level: 1, name: 'Create Team' })).toBeTruthy();
     expect(screen.getByText('团队信息')).toBeTruthy();
     expect(screen.getByLabelText('Team name')).toBeTruthy();
     expect(screen.getByLabelText('Team description')).toBeTruthy();
