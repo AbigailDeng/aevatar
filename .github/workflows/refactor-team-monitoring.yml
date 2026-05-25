@@ -13,13 +13,13 @@ on:
       upstream_ref:
         description: "Branch, tag, or SHA to monitor"
         required: false
-        default: "refactor/iter15-cluster-024-chatasync"
+        default: "dev"
 
 permissions:
   contents: read
 
 concurrency:
-  group: refactor-team-monitoring-${{ github.event.inputs.upstream_repo || 'aevatarAI/aevatar' }}-${{ github.event.inputs.upstream_ref || 'refactor/iter15-cluster-024-chatasync' }}
+  group: refactor-team-monitoring-${{ github.event.inputs.upstream_repo || 'aevatarAI/aevatar' }}-${{ github.event.inputs.upstream_ref || 'dev' }}
   cancel-in-progress: false
 
 jobs:
@@ -36,7 +36,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ${{ github.event.inputs.upstream_repo || 'aevatarAI/aevatar' }}
-          ref: ${{ github.event.inputs.upstream_ref || 'refactor/iter15-cluster-024-chatasync' }}
+          ref: ${{ github.event.inputs.upstream_ref || 'dev' }}
           path: target
           fetch-depth: 0
 
