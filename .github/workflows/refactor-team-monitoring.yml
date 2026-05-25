@@ -1,0 +1,65 @@
+name: refactor-team-monitoring
+
+on:
+  schedule:
+    # Every 6 hours. GitHub schedules use UTC.
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_repo:
+        description: "Repository to monitor"
+        required: false
+        default: "aevatarAI/aevatar"
+      upstream_ref:
+        description: "Branch, tag, or SHA to monitor"
+        required: false
+        default: "refactor/iter15-cluster-024-chatasync"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: refactor-team-monitoring-${{ github.event.inputs.upstream_repo || 'aevatarAI/aevatar' }}-${{ github.event.inputs.upstream_ref || 'refactor/iter15-cluster-024-chatasync' }}
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout monitoring workflow
+        uses: actions/checkout@v4
+        with:
+          path: monitor
+
+      - name: Checkout upstream target
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.inputs.upstream_repo || 'aevatarAI/aevatar' }}
+          ref: ${{ github.event.inputs.upstream_ref || 'refactor/iter15-cluster-024-chatasync' }}
+          path: target
+          fetch-depth: 0
+
+      - name: Prepare Runner
+        uses: ./monitor/.github/actions/prepare-runner
+        with:
+          setup-dotnet: "false"
+          cache-nuget: "false"
+          install-ripgrep: "true"
+          install-buf: "true"
+
+      - name: Run monitoring audit
+        run: |
+          bash monitor/tools/ci/refactor_team_monitoring.sh
+        env:
+          TARGET_REPO_ROOT: ${{ github.workspace }}/target
+          OUTPUT_DIR: ${{ github.workspace }}/monitoring-report
+          REPORT_PATH: ${{ github.workspace }}/monitoring-report/refactor-team-monitoring-${{ github.run_id }}-${{ github.run_attempt }}.md
+
+      - name: Upload monitoring report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: refactor-team-monitoring-report
+          path: monitoring-report/*.md
+          if-no-files-found: error
